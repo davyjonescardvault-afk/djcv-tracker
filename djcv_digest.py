@@ -1,11 +1,10 @@
 """
-Davy Jones' Card Vault — Daily Business Digest
-================================================
-Runs every morning via GitHub Actions.
-Sends a single ntfy notification with:
-  - Top tournament results from One Piece Top Decks
-  - Hot posts from r/OnePieceTCG
-  - Price movements on your watchlist cards (PriceCharting)
+DAVY JONES CARD VAULT — DAILY DIGEST
+
+Sends ntfy notifications with:
+  - Price alerts (one per card, high priority) when thresholds are hit
+  - Daily digest with tournament results, r/OnePieceTCG hot posts, and
+    watchlist price snapshot
 
 SETUP:
   1. Set NTFY_CHANNEL below to your ntfy channel name
@@ -14,7 +13,6 @@ SETUP:
 """
 
 import requests
-import json
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from bs4 import BeautifulSoup
@@ -36,6 +34,7 @@ WATCHLIST = [
 ]
 
 AUD_RATE = 1.55  # USD to AUD conversion rate — update manually as needed
+
 
 # ── REDDIT ───────────────────────────────────────────────────
 def get_reddit_posts():
@@ -60,7 +59,7 @@ def get_reddit_posts():
                     "url":   link.get("href", "")
                 })
         return posts
-    except Exception as e:
+    except Exception:
         return []
 
 
@@ -77,7 +76,6 @@ def get_top_decks():
         soup = BeautifulSoup(resp.text, "html.parser")
         results = []
 
-        # Find tournament result entries
         rows = soup.find_all("tr") or []
         for row in rows[:8]:
             cells = row.find_all("td")
@@ -105,7 +103,6 @@ def get_price(slug):
 
         soup = BeautifulSoup(resp.text, "html.parser")
 
-        # PriceCharting stores price in #used_price or #complete_price
         for price_id in ["#used_price", "#complete_price", "#new_price"]:
             el = soup.select_one(price_id + " .price")
             if el:
@@ -120,30 +117,9 @@ def get_price(slug):
         return None
 
 
-def get_watchlist_prices():
-    """Check all watchlist cards and flag any that hit thresholds."""
-    alerts   = []
-    snapshot = []
-
-    for card in WATCHLIST:
-        price = get_price(card["slug"])
-        if price is None:
-            snapshot.append(f"  {card['name']}: N/A")
-            continue
-
-        snapshot.append(f"  {card['name']}: AU${price:.2f}")
-
-        if price <= card["alert_below"]:
-            alerts.append(f"BUY SIGNAL · {card['name']} · AU${price:.2f} (below AU${card['alert_below']})")
-        elif price >= card["alert_above"]:
-            alerts.append(f"SELL SIGNAL · {card['name']} · AU${price:.2f} (above AU${card['alert_above']})")
-
-    return alerts, snapshot
-
-
 # ── SEND NOTIFICATION ────────────────────────────────────────
-def send_ntfy(title, message, priority="default", tags=""):
-    """Send a push notification via ntfy.sh"""
+def send_ntfy(title, message, priority="default", tags="", markdown=True):
+    """Send a push notification via ntfy.sh with optional markdown rendering."""
     try:
         headers = {
             "Title":    title,
@@ -151,6 +127,8 @@ def send_ntfy(title, message, priority="default", tags=""):
         }
         if tags:
             headers["Tags"] = tags
+        if markdown:
+            headers["Markdown"] = "yes"
 
         requests.post(
             f"{NTFY_SERVER}/{NTFY_CHANNEL}",
@@ -162,41 +140,88 @@ def send_ntfy(title, message, priority="default", tags=""):
         print(f"ntfy error: {e}")
 
 
+# ── FORMATTING HELPERS ───────────────────────────────────────
+def format_price_row(name, price, width=20):
+    """Monospace-align card name and price for clean columns."""
+    price_str = f"${price:.2f}" if price is not None else "N/A"
+    name_trimmed = name[:width].ljust(width)
+    return f"{name_trimmed} {price_str:>8}"
+
+
+def format_alert(card, price, direction):
+    """Single-card alert body in markdown."""
+    if direction == "buy":
+        emoji = "🔴"
+        label = "BUY SIGNAL"
+        target = f"Target: below AU${card['alert_below']:.2f}"
+    else:
+        emoji = "🟢"
+        label = "SELL SIGNAL"
+        target = f"Target: above AU${card['alert_above']:.2f}"
+
+    return (
+        f"## {emoji} {label}\n\n"
+        f"**{card['name']}**\n\n"
+        f"**AU${price:.2f}**\n\n"
+        f"{target}"
+    )
+
+
 # ── MAIN ─────────────────────────────────────────────────────
 def main():
     today = datetime.now(timezone.utc).strftime("%d %b %Y")
+
+    # ── Price alerts — one notification per card ──
+    price_snapshot = []
+    for card in WATCHLIST:
+        price = get_price(card["slug"])
+        if price is None:
+            price_snapshot.append((card["name"], None))
+            continue
+
+        price_snapshot.append((card["name"], price))
+
+        if price <= card["alert_below"]:
+            send_ntfy(
+                title    = f"🔴 BUY · {card['name']} · AU${price:.2f}",
+                message  = format_alert(card, price, "buy"),
+                priority = "high",
+                tags     = "moneybag"
+            )
+        elif price >= card["alert_above"]:
+            send_ntfy(
+                title    = f"🟢 SELL · {card['name']} · AU${price:.2f}",
+                message  = format_alert(card, price, "sell"),
+                priority = "high",
+                tags     = "moneybag"
+            )
+
+    # ── Daily digest — single clean notification ──
     sections = []
 
-    # Price alerts
-    price_alerts, price_snapshot = get_watchlist_prices()
-
-    if price_alerts:
-        send_ntfy(
-            title    = f"PRICE ALERT · {len(price_alerts)} signal(s)",
-            message  = "\n".join(price_alerts),
-            priority = "high",
-            tags     = "moneybag"
-        )
+    # Prices (monospace-aligned)
+    price_lines = [format_price_row(n, p) for n, p in price_snapshot]
+    sections.append(
+        "## 💰 Watchlist\n\n"
+        "```\n" + "\n".join(price_lines) + "\n```"
+    )
 
     # Tournament results
     top_decks = get_top_decks()
     if top_decks:
-        sections.append("TOURNAMENT RESULTS\n" + "\n".join(top_decks))
+        lines = "\n".join(f"• {d}" for d in top_decks)
+        sections.append(f"## 🏆 JP Tournaments\n\n{lines}")
 
     # Reddit hot posts
     reddit_posts = get_reddit_posts()
     if reddit_posts:
-        post_lines = [f"· {p['title']}" for p in reddit_posts]
-        sections.append("r/OnePieceTCG TODAY\n" + "\n".join(post_lines))
+        lines = "\n".join(f"• {p['title']}" for p in reddit_posts)
+        sections.append(f"## 🔥 r/OnePieceTCG\n\n{lines}")
 
-    # Price snapshot
-    sections.append("PRICE SNAPSHOT\n" + "\n".join(price_snapshot))
-
-    # Send daily digest
     if sections:
-        digest = "\n\n".join(sections)
+        digest = "\n\n---\n\n".join(sections)
         send_ntfy(
-            title   = f"DJCV Daily Digest · {today}",
+            title   = f"DJCV · {today}",
             message = digest,
             tags    = "card_index_dividers"
         )
